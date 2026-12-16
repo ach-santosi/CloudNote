@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ambil isi repositori
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Buat daftar URL semua file
         run: |
