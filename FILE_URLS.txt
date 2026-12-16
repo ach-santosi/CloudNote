@@ -4,6 +4,7 @@ https://raw.githubusercontent.com/ach-santosi/CloudNote/main/.github/workflows/a
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/.github/workflows/build.yml
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/.github/workflows/list-urls.yml
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/.gitignore
+https://raw.githubusercontent.com/ach-santosi/CloudNote/main/FILE_URLS.txt
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/README.md
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/index.html
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/package.json
@@ -32,6 +33,7 @@ https://github.com/ach-santosi/CloudNote/blob/main/.github/workflows/auto-unzip.
 https://github.com/ach-santosi/CloudNote/blob/main/.github/workflows/build.yml
 https://github.com/ach-santosi/CloudNote/blob/main/.github/workflows/list-urls.yml
 https://github.com/ach-santosi/CloudNote/blob/main/.gitignore
+https://github.com/ach-santosi/CloudNote/blob/main/FILE_URLS.txt
 https://github.com/ach-santosi/CloudNote/blob/main/README.md
 https://github.com/ach-santosi/CloudNote/blob/main/index.html
 https://github.com/ach-santosi/CloudNote/blob/main/package.json
