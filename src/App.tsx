@@ -53,6 +53,7 @@ const createDefaultTab = (index = 1): NoteTab => ({
 });
 
 const isLikelyBinary = (bytes: Uint8Array): boolean => {
+  // BOM UTF-16 LE/BE -> bukan biner
   if (bytes.length >= 2) {
     const b0 = bytes[0];
     const b1 = bytes[1];
@@ -67,6 +68,12 @@ const isLikelyBinary = (bytes: Uint8Array): boolean => {
   }
   return false;
 };
+
+const isSameContent = (a: NoteTab, b: NoteTab): boolean =>
+  a.title === b.title &&
+  a.content === b.content &&
+  a.language === b.language &&
+  a.position === b.position;
 
 export default function App() {
   const isDebugMode = useMemo(() => {
@@ -262,7 +269,9 @@ export default function App() {
           mutateDirty((s) => s.delete(tabToSave.id));
           setTabs((prev) => {
             const filtered = prev.filter((t) => t.id !== tabToSave.id);
-            return filtered.length > 0 ? filtered : [createDefaultTab(1)];
+            const next = filtered.length > 0 ? filtered : [createDefaultTab(1)];
+            tabsRef.current = next;
+            return next;
           });
           cloudMetaRef.current[tabToSave.id] = {
             updated_at: cloudUpdatedAt,
@@ -289,31 +298,36 @@ export default function App() {
 
           if (remoteTime >= localTime) {
             // Remote lebih baru -> terima remote, simpan lokal sebagai conflict-copy
+            const conflictTitle = `conflict-${tabToSave.title}`;
             const conflictCopy: NoteTab = {
               ...tabToSave,
               id: generateId(),
-              title: `conflict-${tabToSave.title}`,
-              position: tabsRef.current.length,
+              title: conflictTitle,
+              position: Math.max(0, ...tabsRef.current.map((x) => x.position)) + 1,
               updated_at: new Date().toISOString(),
               deleted_at: null,
             };
 
-            setTabs((prev) => [
-              ...prev.map((t) =>
-                t.id === tabToSave.id
-                  ? {
-                      ...t,
-                      title: cloudRow.title,
-                      content: cloudRow.content,
-                      language: cloudRow.language,
-                      position: cloudRow.position,
-                      updated_at: cloudUpdatedAt,
-                      deleted_at: null,
-                    }
-                  : t
-              ),
-              conflictCopy,
-            ]);
+            setTabs((prev) => {
+              const next = [
+                ...prev.map((t) =>
+                  t.id === tabToSave.id
+                    ? {
+                        ...t,
+                        title: cloudRow.title,
+                        content: cloudRow.content,
+                        language: cloudRow.language,
+                        position: cloudRow.position,
+                        updated_at: cloudUpdatedAt,
+                        deleted_at: null,
+                      }
+                    : t
+                ),
+                conflictCopy,
+              ];
+              tabsRef.current = next;
+              return next;
+            });
 
             mutateDirty((s) => {
               s.delete(tabToSave.id);
@@ -327,7 +341,7 @@ export default function App() {
               deleted_at: cloudDeletedAt,
             };
             setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
-            setLastDebugEvent(`Konflik: remote menang, lokal -> ${conflictCopy.title}`);
+            setLastDebugEvent(`Konflik: remote menang, lokal -> ${conflictTitle}`);
             return 'saved';
           }
         }
@@ -538,7 +552,9 @@ export default function App() {
                 mutatePendingDeletes((s) => s.delete(incoming.id));
                 setTabs((prev) => {
                   const filtered = prev.filter((t) => t.id !== incoming.id);
-                  return filtered.length > 0 ? filtered : [createDefaultTab(1)];
+                  const next = filtered.length > 0 ? filtered : [createDefaultTab(1)];
+                  tabsRef.current = next;
+                  return next;
                 });
                 setLastDebugEvent(`Realtime tombstone: ${incoming.title}`);
                 return;
@@ -551,13 +567,7 @@ export default function App() {
                 const incomingTime = new Date(incoming.updated_at).getTime();
                 const localTime = new Date(local.updated_at).getTime();
 
-                const isSamePayload =
-                  incoming.title === local.title &&
-                  incoming.content === local.content &&
-                  incoming.language === local.language &&
-                  incoming.position === local.position;
-
-                if (isSamePayload) {
+                if (isSameContent(incoming, local)) {
                   mutateDirty((s) => s.delete(incoming.id));
                   return;
                 }
@@ -565,14 +575,20 @@ export default function App() {
                 if (incomingTime <= localTime) return;
 
                 mutateDirty((s) => s.delete(incoming.id));
-                setTabs((prev) =>
-                  prev.map((t) =>
+                setTabs((prev) => {
+                  const next = prev.map((t) =>
                     t.id === incoming.id ? { ...t, ...incoming, deleted_at: null } : t
-                  )
-                );
+                  );
+                  tabsRef.current = next;
+                  return next;
+                });
                 setLastDebugEvent(`Realtime update: ${incoming.title}`);
               } else {
-                setTabs((prev) => [...prev, { ...incoming, deleted_at: null }]);
+                setTabs((prev) => {
+                  const next = [...prev, { ...incoming, deleted_at: null }];
+                  tabsRef.current = next;
+                  return next;
+                });
               }
             } else if (payload.eventType === 'DELETE') {
               const deletedId = payload.old?.id as string | undefined;
@@ -581,7 +597,9 @@ export default function App() {
               setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
               setTabs((prev) => {
                 const filtered = prev.filter((t) => t.id !== deletedId);
-                return filtered.length > 0 ? filtered : [createDefaultTab(1)];
+                const next = filtered.length > 0 ? filtered : [createDefaultTab(1)];
+                tabsRef.current = next;
+                return next;
               });
             }
           }
@@ -632,6 +650,41 @@ export default function App() {
       }
 
       const merged: NoteTab[] = [];
+      const existingConflictKeys = new Set(
+        tabsRef.current
+          .filter((x) => x.title.startsWith('conflict-'))
+          .map((x) => `${x.title}::${x.content}`)
+      );
+
+      const maxInitialPos = Math.max(
+        0,
+        ...tabsRef.current.map((t) => t.position),
+        ...existingCloud.map((c) => c.position)
+      );
+
+      const pushConflictCopy = (
+        loser: NoteTab,
+        baseTitle: string,
+        position: number
+      ) => {
+        const conflictTitle = `conflict-${baseTitle}`;
+        const key = `${conflictTitle}::${loser.content}`;
+        if (existingConflictKeys.has(key)) return;
+        existingConflictKeys.add(key);
+
+        const conflictCopy: NoteTab = {
+          id: generateId(),
+          title: conflictTitle,
+          content: loser.content,
+          language: loser.language,
+          position,
+          updated_at: new Date().toISOString(),
+          deleted_at: null,
+        };
+        merged.push(conflictCopy);
+        mutateDirty((s) => s.add(conflictCopy.id));
+        setLastDebugEvent(`Konflik disimpan: ${conflictTitle}`);
+      };
 
       for (const t of tabsRef.current) {
         if (pendingDeletesRef.current.has(t.id)) continue;
@@ -653,13 +706,36 @@ export default function App() {
             continue;
           }
 
-          if (new Date(t.updated_at) > new Date(cloud.updated_at)) {
+          if (isSameContent(t, cloud)) {
+            merged.push({ ...cloud, deleted_at: null });
+            mutateDirty((s) => s.delete(t.id));
+            continue;
+          }
+
+          // Konten berbeda -> konflik
+          const localTime = new Date(t.updated_at).getTime();
+          const cloudTime = new Date(cloud.updated_at).getTime();
+
+          if (cloudTime >= localTime) {
+            // Cloud/online menang untuk tab utama
+            merged.push({ ...cloud, deleted_at: null });
+            mutateDirty((s) => s.delete(t.id));
+
+            // Simpan versi offline yang kalah jadi conflict copy
+            pushConflictCopy(t, t.title, maxInitialPos + 1);
+          } else {
+            // Lokal/offline menang untuk tab utama
             merged.push({ ...t, deleted_at: null });
             mutateDirty((s) => s.add(t.id));
-          } else {
-            merged.push({ ...cloud, deleted_at: null });
+
+            // Simpan versi cloud yang kalah jadi conflict copy
+            pushConflictCopy(cloud, cloud.title, maxInitialPos + 1);
           }
-        } else if (t.content.trim().length > 0 && t.title !== 'welcome.md') {
+          continue;
+        }
+
+        // Hanya lokal
+        if (t.content.trim().length > 0 && t.title !== 'welcome.md') {
           merged.push({ ...t, deleted_at: null });
           mutateDirty((s) => s.add(t.id));
         } else {
@@ -674,7 +750,11 @@ export default function App() {
       }
 
       merged.sort((a, b) => a.position - b.position);
-      setTabs(merged.length > 0 ? merged : [createDefaultTab(1)]);
+      const finalTabs = merged.length > 0 ? merged : [createDefaultTab(1)];
+
+      // Sinkronkan ref sebelum flushSync agar tab conflict baru ikut ter-upload
+      tabsRef.current = finalTabs;
+      setTabs(finalTabs);
 
       setupRealtime();
 
@@ -759,13 +839,23 @@ export default function App() {
       updated_at: new Date().toISOString(),
       deleted_at: null,
     };
-    setTabs((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    setTabs((prev) => {
+      const next = prev.map((t) => (t.id === updated.id ? updated : t));
+      tabsRef.current = next;
+      return next;
+    });
     scheduleCloudSave(updated);
   };
 
   const handleNewTab = () => {
-    const newTab = createDefaultTab(tabsRef.current.length + 1);
-    setTabs((prev) => [...prev, newTab]);
+    const newTab = createDefaultTab(
+      Math.max(0, ...tabsRef.current.map((t) => t.position)) + 1
+    );
+    setTabs((prev) => {
+      const next = [...prev, newTab];
+      tabsRef.current = next;
+      return next;
+    });
     setActiveTabId(newTab.id);
     scheduleCloudSave(newTab);
   };
@@ -780,6 +870,7 @@ export default function App() {
 
     const idx = tabsRef.current.findIndex((t) => t.id === id);
     const nextTabs = tabsRef.current.filter((t) => t.id !== id);
+    tabsRef.current = nextTabs;
     setTabs(nextTabs);
 
     if (activeTabId === id) {
@@ -815,7 +906,11 @@ export default function App() {
       deleted_at: null,
     };
 
-    setTabs((prev) => prev.map((t) => (t.id === id ? updated : t)));
+    setTabs((prev) => {
+      const next = prev.map((t) => (t.id === id ? updated : t));
+      tabsRef.current = next;
+      return next;
+    });
     scheduleCloudSave(updated);
   };
 
@@ -826,11 +921,15 @@ export default function App() {
       ...target,
       id: generateId(),
       title: `copy-${target.title}`,
-      position: tabsRef.current.length,
+      position: Math.max(0, ...tabsRef.current.map((x) => x.position)) + 1,
       updated_at: new Date().toISOString(),
       deleted_at: null,
     };
-    setTabs((prev) => [...prev, copy]);
+    setTabs((prev) => {
+      const next = [...prev, copy];
+      tabsRef.current = next;
+      return next;
+    });
     setActiveTabId(copy.id);
     scheduleCloudSave(copy);
   };
@@ -844,7 +943,11 @@ export default function App() {
       updated_at: new Date().toISOString(),
       deleted_at: null,
     };
-    setTabs((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    setTabs((prev) => {
+      const next = prev.map((t) => (t.id === updated.id ? updated : t));
+      tabsRef.current = next;
+      return next;
+    });
     scheduleCloudSave(updated);
   };
 
@@ -882,11 +985,15 @@ export default function App() {
         title: file.name,
         content: text,
         language: detectLanguageFromFilename(file.name),
-        position: tabsRef.current.length,
+        position: Math.max(0, ...tabsRef.current.map((t) => t.position)) + 1,
         updated_at: new Date().toISOString(),
         deleted_at: null,
       };
-      setTabs((prev) => [...prev, importedTab]);
+      setTabs((prev) => {
+        const next = [...prev, importedTab];
+        tabsRef.current = next;
+        return next;
+      });
       setActiveTabId(importedTab.id);
       scheduleCloudSave(importedTab);
     };
