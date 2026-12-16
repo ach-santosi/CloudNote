@@ -15,6 +15,7 @@ import { TabBar } from './components/TabBar';
 import { MobileAccessoryBar } from './components/MobileAccessoryBar';
 import { StatusBar } from './components/StatusBar';
 import { AuthModal } from './components/AuthModal';
+import { DebugPanel } from './components/DebugPanel';
 
 const LOCAL_STORAGE_KEY = 'cloudpad_tabs_v1';
 const ACTIVE_TAB_KEY = 'cloudpad_active_tab_v1';
@@ -22,6 +23,21 @@ const THEME_KEY = 'cloudpad_theme_v1';
 const MANUAL_LANG_KEY = 'cloudpad_manual_lang_v1';
 const PENDING_DELETES_KEY = 'cloudpad_pending_deletes_v1';
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
+
+interface CloudMeta {
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+interface CloudNoteRow {
+  id: string;
+  title: string;
+  content: string;
+  language: LanguageId;
+  position: number;
+  updated_at: string;
+  deleted_at: string | null;
+}
 
 const createDefaultTab = (index = 1): NoteTab => ({
   id: generateId(),
@@ -37,7 +53,6 @@ const createDefaultTab = (index = 1): NoteTab => ({
 });
 
 const isLikelyBinary = (bytes: Uint8Array): boolean => {
-  // BOM UTF-16 LE/BE -> bukan biner
   if (bytes.length >= 2) {
     const b0 = bytes[0];
     const b1 = bytes[1];
@@ -54,6 +69,14 @@ const isLikelyBinary = (bytes: Uint8Array): boolean => {
 };
 
 export default function App() {
+  const isDebugMode = useMemo(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('debug') === '1';
+    } catch {
+      return false;
+    }
+  }, []);
+
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem(THEME_KEY);
     return saved === 'light' ? 'light' : 'dark';
@@ -86,11 +109,15 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('guest');
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   const [dirtyIds, setDirtyIds] = useState<string[]>([]);
+  const [pendingDeletesList, setPendingDeletesList] = useState<string[]>([]);
+  const [cloudMetaCount, setCloudMetaCount] = useState<number>(0);
+  const [lastDebugEvent, setLastDebugEvent] = useState<string>('');
 
   const editorRef = useRef<ReactCodeMirrorRef>(null);
   const saveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const dirtyIdsRef = useRef<Set<string>>(new Set());
   const pendingDeletesRef = useRef<Set<string>>(new Set());
+  const cloudMetaRef = useRef<Record<string, CloudMeta>>({});
   const isFlushingRef = useRef(false);
   const flushAgainRef = useRef(false);
   const manualLangRef = useRef<Record<string, boolean>>({});
@@ -127,7 +154,10 @@ export default function App() {
       const raw = localStorage.getItem(PENDING_DELETES_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) pendingDeletesRef.current = new Set(parsed);
+        if (Array.isArray(parsed)) {
+          pendingDeletesRef.current = new Set(parsed);
+          setPendingDeletesList(parsed);
+        }
       }
     } catch {}
   }, []);
@@ -146,11 +176,10 @@ export default function App() {
 
   const mutatePendingDeletes = useCallback((fn: (s: Set<string>) => void) => {
     fn(pendingDeletesRef.current);
+    const arr = Array.from(pendingDeletesRef.current);
+    setPendingDeletesList(arr);
     try {
-      localStorage.setItem(
-        PENDING_DELETES_KEY,
-        JSON.stringify(Array.from(pendingDeletesRef.current))
-      );
+      localStorage.setItem(PENDING_DELETES_KEY, JSON.stringify(arr));
     } catch {}
   }, []);
 
@@ -196,6 +225,143 @@ export default function App() {
     };
   }, []);
 
+  // ---- Optimistic locking save per tab ----
+  const performOptimisticSave = useCallback(
+    async (
+      tabToSave: NoteTab,
+      currentUser: User
+    ): Promise<'saved' | 'deleted-remote' | 'error'> => {
+      const client = supabase;
+      if (!client) return 'error';
+
+      const prevMeta = cloudMetaRef.current[tabToSave.id];
+
+      const { data: rawCloudRow, error: fetchErr } = await client
+        .from('notes')
+        .select('id, title, content, language, position, updated_at, deleted_at')
+        .eq('id', tabToSave.id)
+        .eq('user_id', currentUser.id)
+        .maybeSingle();
+
+      if (fetchErr) {
+        setLastDebugEvent(`Fetch gagal: ${fetchErr.message}`);
+        return 'error';
+      }
+
+      const cloudRow = rawCloudRow as CloudNoteRow | null;
+
+      if (cloudRow) {
+        const cloudUpdatedAt = cloudRow.updated_at;
+        const cloudDeletedAt = cloudRow.deleted_at ?? null;
+
+        // 1) Tombstone di cloud lebih baru -> jangan hidupkan lagi
+        if (
+          cloudDeletedAt &&
+          new Date(cloudDeletedAt).getTime() >= new Date(tabToSave.updated_at).getTime()
+        ) {
+          mutateDirty((s) => s.delete(tabToSave.id));
+          setTabs((prev) => {
+            const filtered = prev.filter((t) => t.id !== tabToSave.id);
+            return filtered.length > 0 ? filtered : [createDefaultTab(1)];
+          });
+          cloudMetaRef.current[tabToSave.id] = {
+            updated_at: cloudUpdatedAt,
+            deleted_at: cloudDeletedAt,
+          };
+          setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
+          setLastDebugEvent(`Tombstone menang: ${tabToSave.title}`);
+          return 'deleted-remote';
+        }
+
+        // 2) Deteksi konflik: cloud berubah sejak meta terakhir & isinya berbeda
+        const remoteChangedSinceMeta =
+          Boolean(prevMeta) && prevMeta.updated_at !== cloudUpdatedAt;
+
+        const contentDiffers =
+          cloudRow.title !== tabToSave.title ||
+          cloudRow.content !== tabToSave.content ||
+          cloudRow.language !== tabToSave.language ||
+          cloudRow.position !== tabToSave.position;
+
+        if (remoteChangedSinceMeta && contentDiffers) {
+          const remoteTime = new Date(cloudUpdatedAt).getTime();
+          const localTime = new Date(tabToSave.updated_at).getTime();
+
+          if (remoteTime >= localTime) {
+            // Remote lebih baru -> terima remote, simpan lokal sebagai conflict-copy
+            const conflictCopy: NoteTab = {
+              ...tabToSave,
+              id: generateId(),
+              title: `conflict-${tabToSave.title}`,
+              position: tabsRef.current.length,
+              updated_at: new Date().toISOString(),
+              deleted_at: null,
+            };
+
+            setTabs((prev) => [
+              ...prev.map((t) =>
+                t.id === tabToSave.id
+                  ? {
+                      ...t,
+                      title: cloudRow.title,
+                      content: cloudRow.content,
+                      language: cloudRow.language,
+                      position: cloudRow.position,
+                      updated_at: cloudUpdatedAt,
+                      deleted_at: null,
+                    }
+                  : t
+              ),
+              conflictCopy,
+            ]);
+
+            mutateDirty((s) => {
+              s.delete(tabToSave.id);
+              s.add(conflictCopy.id);
+            });
+
+            flushAgainRef.current = true;
+
+            cloudMetaRef.current[tabToSave.id] = {
+              updated_at: cloudUpdatedAt,
+              deleted_at: cloudDeletedAt,
+            };
+            setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
+            setLastDebugEvent(`Konflik: remote menang, lokal -> ${conflictCopy.title}`);
+            return 'saved';
+          }
+        }
+      }
+
+      // 3) Tidak ada konflik -> upsert versi lokal
+      const { error: upsertErr } = await client.from('notes').upsert({
+        id: tabToSave.id,
+        user_id: currentUser.id,
+        title: tabToSave.title,
+        content: tabToSave.content,
+        language: tabToSave.language,
+        position: tabToSave.position,
+        updated_at: tabToSave.updated_at,
+        deleted_at: null,
+      });
+
+      if (upsertErr) {
+        setLastDebugEvent(`Upsert gagal: ${upsertErr.message}`);
+        return 'error';
+      }
+
+      cloudMetaRef.current[tabToSave.id] = {
+        updated_at: tabToSave.updated_at,
+        deleted_at: null,
+      };
+      setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
+      mutateDirty((s) => s.delete(tabToSave.id));
+      return 'saved';
+    },
+    [mutateDirty]
+  );
+
+  // ---- Flush: soft delete + optimistic save untuk semua dirty ----
   const flushSync = useCallback(async () => {
     if (isFlushingRef.current) {
       flushAgainRef.current = true;
@@ -203,9 +369,12 @@ export default function App() {
     }
 
     isFlushingRef.current = true;
+    let pass = 0;
     try {
       do {
         flushAgainRef.current = false;
+        pass += 1;
+        if (pass > 5) break;
 
         const client = supabase;
         const currentUser = userRef.current;
@@ -213,6 +382,7 @@ export default function App() {
 
         setSyncStatus('syncing');
 
+        // 1) Soft delete antrean hapus
         for (const id of Array.from(pendingDeletesRef.current)) {
           const nowIso = new Date().toISOString();
           const { error } = await client
@@ -221,10 +391,15 @@ export default function App() {
             .eq('id', id)
             .eq('user_id', currentUser.id);
 
-          if (error) break;
+          if (error) {
+            setLastDebugEvent(`Soft-delete gagal: ${error.message}`);
+            break;
+          }
           mutatePendingDeletes((s) => s.delete(id));
+          cloudMetaRef.current[id] = { updated_at: nowIso, deleted_at: nowIso };
         }
 
+        // 2) Simpan semua dirty tabs
         const dirtyTabs = tabsRef.current.filter((t) => dirtyIdsRef.current.has(t.id));
         for (const t of dirtyTabs) {
           if (pendingDeletesRef.current.has(t.id)) {
@@ -232,33 +407,23 @@ export default function App() {
             continue;
           }
 
-          const { error } = await client
-            .from('notes')
-            .upsert({
-              id: t.id,
-              user_id: currentUser.id,
-              title: t.title,
-              content: t.content,
-              language: t.language,
-              position: t.position,
-              updated_at: t.updated_at,
-              deleted_at: null,
-            });
-
-          if (error) break;
-          mutateDirty((s) => s.delete(t.id));
+          const result = await performOptimisticSave(t, currentUser);
+          if (result === 'error') break;
         }
+
+        setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
 
         if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
           setSyncStatus('error');
         } else {
           setSyncStatus('synced');
+          setLastDebugEvent(`Synced ${new Date().toLocaleTimeString()}`);
         }
       } while (flushAgainRef.current);
     } finally {
       isFlushingRef.current = false;
     }
-  }, [mutateDirty, mutatePendingDeletes]);
+  }, [mutateDirty, mutatePendingDeletes, performOptimisticSave]);
 
   useEffect(() => {
     const handler = () => {
@@ -271,6 +436,7 @@ export default function App() {
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
+      setLastDebugEvent('Event: online');
       if (!userRef.current) return;
       if (resyncRef.current) {
         void resyncRef.current();
@@ -278,7 +444,10 @@ export default function App() {
         void flushSync();
       }
     };
-    const handleOffline = () => setIsOnline(false);
+    const handleOffline = () => {
+      setIsOnline(false);
+      setLastDebugEvent('Event: offline');
+    };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     return () => {
@@ -303,6 +472,7 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [flushSync]);
 
+  // ---- Auth ----
   useEffect(() => {
     if (!supabase) return;
 
@@ -319,6 +489,7 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
+  // ---- Load + merge + realtime ----
   const userId = user?.id ?? null;
 
   useEffect(() => {
@@ -348,6 +519,12 @@ export default function App() {
             if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
               const incoming = payload.new as NoteTab;
 
+              cloudMetaRef.current[incoming.id] = {
+                updated_at: incoming.updated_at,
+                deleted_at: incoming.deleted_at ?? null,
+              };
+              setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
+
               if (incoming.deleted_at) {
                 const local = tabsRef.current.find((t) => t.id === incoming.id);
                 const deletedTime = new Date(incoming.deleted_at).getTime();
@@ -363,6 +540,7 @@ export default function App() {
                   const filtered = prev.filter((t) => t.id !== incoming.id);
                   return filtered.length > 0 ? filtered : [createDefaultTab(1)];
                 });
+                setLastDebugEvent(`Realtime tombstone: ${incoming.title}`);
                 return;
               }
 
@@ -392,12 +570,15 @@ export default function App() {
                     t.id === incoming.id ? { ...t, ...incoming, deleted_at: null } : t
                   )
                 );
+                setLastDebugEvent(`Realtime update: ${incoming.title}`);
               } else {
                 setTabs((prev) => [...prev, { ...incoming, deleted_at: null }]);
               }
             } else if (payload.eventType === 'DELETE') {
               const deletedId = payload.old?.id as string | undefined;
               if (!deletedId || pendingDeletesRef.current.has(deletedId)) return;
+              delete cloudMetaRef.current[deletedId];
+              setCloudMetaCount(Object.keys(cloudMetaRef.current).length);
               setTabs((prev) => {
                 const filtered = prev.filter((t) => t.id !== deletedId);
                 return filtered.length > 0 ? filtered : [createDefaultTab(1)];
@@ -428,12 +609,23 @@ export default function App() {
       if (error) {
         console.error('Failed to fetch notes:', error);
         setSyncStatus('error');
+        setLastDebugEvent(`Load gagal: ${error.message}`);
         setupRealtime();
         return;
       }
 
       const existingCloud = (cloudNotes || []) as NoteTab[];
       const cloudById = new Map(existingCloud.map((n) => [n.id, n]));
+
+      const nextMeta: Record<string, CloudMeta> = {};
+      for (const n of existingCloud) {
+        nextMeta[n.id] = {
+          updated_at: n.updated_at,
+          deleted_at: n.deleted_at ?? null,
+        };
+      }
+      cloudMetaRef.current = nextMeta;
+      setCloudMetaCount(Object.keys(nextMeta).length);
 
       for (const id of pendingDeletesRef.current) {
         cloudById.delete(id);
@@ -490,6 +682,7 @@ export default function App() {
         await flushSync();
       } else {
         setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+        setLastDebugEvent(`Loaded ${new Date().toLocaleTimeString()}`);
       }
     };
 
@@ -506,6 +699,7 @@ export default function App() {
     };
   }, [userId, flushSync, mutateDirty, mutatePendingDeletes]);
 
+  // ---- Save debounce per tab ----
   const scheduleCloudSave = useCallback(
     (tabToSave: NoteTab) => {
       const client = supabase;
@@ -540,31 +734,21 @@ export default function App() {
         const latest = tabsRef.current.find((t) => t.id === tabToSave.id);
         if (!latest) return;
 
-        const { error } = await client.from('notes').upsert({
-          id: latest.id,
-          user_id: currentUser.id,
-          title: latest.title,
-          content: latest.content,
-          language: latest.language,
-          position: latest.position,
-          updated_at: latest.updated_at,
-          deleted_at: null,
-        });
-
-        if (error) {
+        const result = await performOptimisticSave(latest, currentUser);
+        if (result === 'error') {
           setSyncStatus(navigator.onLine ? 'error' : 'offline');
           return;
         }
 
-        mutateDirty((s) => s.delete(latest.id));
-        setSyncStatus(
-          dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0
-            ? 'syncing'
-            : 'synced'
-        );
+        if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
+          void flushSync();
+        } else {
+          setSyncStatus('synced');
+          setLastDebugEvent(`Saved ${new Date().toLocaleTimeString()}`);
+        }
       }, 800);
     },
-    [mutateDirty]
+    [mutateDirty, performOptimisticSave, flushSync]
   );
 
   const handleContentChange = (value: string) => {
@@ -781,6 +965,8 @@ export default function App() {
     dirtyIdsRef.current.clear();
     setDirtyIds([]);
     mutatePendingDeletes((s) => s.clear());
+    cloudMetaRef.current = {};
+    setCloudMetaCount(0);
     if (supabase) await supabase.auth.signOut();
     setUser(null);
     setSyncStatus('guest');
@@ -889,6 +1075,23 @@ export default function App() {
         onChangeLanguage={handleChangeLanguage}
         syncStatus={isOnline ? syncStatus : user ? 'offline' : 'guest'}
       />
+
+      {isDebugMode && (
+        <DebugPanel
+          online={isOnline}
+          userEmail={user?.email ?? null}
+          userId={userId}
+          syncStatus={syncStatus}
+          tabsCount={tabs.length}
+          activeTabTitle={activeTab?.title ?? null}
+          dirtyIds={dirtyIds}
+          pendingDeletes={pendingDeletesList}
+          cloudMetaCount={cloudMetaCount}
+          lastEvent={lastDebugEvent}
+          onResync={() => resyncRef.current?.()}
+          onFlush={() => void flushSync()}
+        />
+      )}
 
       <AuthModal isOpen={authModalOpen} onClose={() => setAuthModalOpen(false)} />
     </div>
