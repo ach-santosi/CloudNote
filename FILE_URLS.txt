@@ -25,6 +25,7 @@ https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/utils/id.ts
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/utils/languages.ts
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/vite-env.d.ts
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/supabase-schema.sql
+https://raw.githubusercontent.com/ach-santosi/CloudNote/main/superbase.md
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/tailwind.config.js
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/tsconfig.json
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/vite.config.ts
@@ -56,6 +57,7 @@ https://github.com/ach-santosi/CloudNote/blob/main/src/utils/id.ts
 https://github.com/ach-santosi/CloudNote/blob/main/src/utils/languages.ts
 https://github.com/ach-santosi/CloudNote/blob/main/src/vite-env.d.ts
 https://github.com/ach-santosi/CloudNote/blob/main/supabase-schema.sql
+https://github.com/ach-santosi/CloudNote/blob/main/superbase.md
 https://github.com/ach-santosi/CloudNote/blob/main/tailwind.config.js
 https://github.com/ach-santosi/CloudNote/blob/main/tsconfig.json
 https://github.com/ach-santosi/CloudNote/blob/main/vite.config.ts
