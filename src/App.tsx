@@ -33,10 +33,11 @@ const createDefaultTab = (index = 1): NoteTab => ({
   language: index === 1 ? 'markdown' : 'plaintext',
   position: index - 1,
   updated_at: new Date().toISOString(),
+  deleted_at: null,
 });
 
 const isLikelyBinary = (bytes: Uint8Array): boolean => {
-  // BOM UTF-16 LE/BE -> bukan biner (setiap karakter ASCII punya byte 0)
+  // BOM UTF-16 LE/BE -> bukan biner
   if (bytes.length >= 2) {
     const b0 = bytes[0];
     const b1 = bytes[1];
@@ -63,7 +64,10 @@ export default function App() {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const active = parsed.filter((t: NoteTab) => !t.deleted_at);
+          if (active.length > 0) return active;
+        }
       }
     } catch {}
     return [createDefaultTab(1)];
@@ -88,6 +92,7 @@ export default function App() {
   const dirtyIdsRef = useRef<Set<string>>(new Set());
   const pendingDeletesRef = useRef<Set<string>>(new Set());
   const isFlushingRef = useRef(false);
+  const flushAgainRef = useRef(false);
   const manualLangRef = useRef<Record<string, boolean>>({});
   const tabsRef = useRef<NoteTab[]>(tabs);
   const userRef = useRef<User | null>(null);
@@ -97,7 +102,6 @@ export default function App() {
     return tabs.find((t) => t.id === activeTabId) || tabs[0];
   }, [tabs, activeTabId]);
 
-  // ---- Ref mirrors agar callback tidak menangkap state basi ----
   useEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
@@ -110,7 +114,6 @@ export default function App() {
     }
   }, [user]);
 
-  // ---- Bahasa yang dipilih manual tidak boleh ditimpa saat rename ----
   useEffect(() => {
     try {
       manualLangRef.current = JSON.parse(localStorage.getItem(MANUAL_LANG_KEY) || '{}');
@@ -119,7 +122,6 @@ export default function App() {
     }
   }, []);
 
-  // ---- Restore antrean delete dari localStorage ----
   useEffect(() => {
     try {
       const raw = localStorage.getItem(PENDING_DELETES_KEY);
@@ -137,13 +139,11 @@ export default function App() {
     } catch {}
   };
 
-  // ---- Mutator dirty set (ref + state agar UI ikut refresh) ----
   const mutateDirty = useCallback((fn: (s: Set<string>) => void) => {
     fn(dirtyIdsRef.current);
     setDirtyIds(Array.from(dirtyIdsRef.current));
   }, []);
 
-  // ---- Mutator pending deletes (ref + persist ke localStorage) ----
   const mutatePendingDeletes = useCallback((fn: (s: Set<string>) => void) => {
     fn(pendingDeletesRef.current);
     try {
@@ -170,11 +170,11 @@ export default function App() {
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
 
-  // ---- Persist localStorage: debounce + flush saat pagehide ----
   useEffect(() => {
     const write = () => {
       try {
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(tabsRef.current));
+        const activeTabs = tabsRef.current.filter((t) => !t.deleted_at);
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(activeTabs));
       } catch {}
     };
     const timer = setTimeout(write, 400);
@@ -189,7 +189,6 @@ export default function App() {
     if (activeTabId) localStorage.setItem(ACTIVE_TAB_KEY, activeTabId);
   }, [activeTabId]);
 
-  // ---- Bersihkan timer saat unmount ----
   useEffect(() => {
     const timers = saveTimersRef.current;
     return () => {
@@ -197,61 +196,70 @@ export default function App() {
     };
   }, []);
 
-  // ---- Flush: kirim semua perubahan yang belum tersinkron (delete + upsert) ----
-  // Mutex via isFlushingRef mencegah dua flush paralel.
   const flushSync = useCallback(async () => {
-    if (isFlushingRef.current) return;
+    if (isFlushingRef.current) {
+      flushAgainRef.current = true;
+      return;
+    }
+
     isFlushingRef.current = true;
     try {
-      const client = supabase;
-      const currentUser = userRef.current;
-      if (!client || !currentUser || !navigator.onLine) return;
+      do {
+        flushAgainRef.current = false;
 
-      setSyncStatus('syncing');
+        const client = supabase;
+        const currentUser = userRef.current;
+        if (!client || !currentUser || !navigator.onLine) break;
 
-      for (const id of Array.from(pendingDeletesRef.current)) {
-        const { error } = await client
-          .from('notes')
-          .delete()
-          .eq('id', id)
-          .eq('user_id', currentUser.id);
-        if (error) break; // jaringan bermasalah, coba lagi saat event online berikutnya
-        mutatePendingDeletes((s) => s.delete(id));
-      }
+        setSyncStatus('syncing');
 
-      const dirtyTabs = tabsRef.current.filter((t) => dirtyIdsRef.current.has(t.id));
-      for (const t of dirtyTabs) {
-        // Jangan upsert jika tab ternyata sudah dihapus/antre delete
-        if (pendingDeletesRef.current.has(t.id)) {
-          mutateDirty((s) => s.delete(t.id));
-          continue;
+        for (const id of Array.from(pendingDeletesRef.current)) {
+          const nowIso = new Date().toISOString();
+          const { error } = await client
+            .from('notes')
+            .update({ deleted_at: nowIso, updated_at: nowIso })
+            .eq('id', id)
+            .eq('user_id', currentUser.id);
+
+          if (error) break;
+          mutatePendingDeletes((s) => s.delete(id));
         }
-        const { error } = await client
-          .from('notes')
-          .upsert({
-            id: t.id,
-            user_id: currentUser.id,
-            title: t.title,
-            content: t.content,
-            language: t.language,
-            position: t.position,
-            updated_at: t.updated_at,
-          });
-        if (error) break;
-        mutateDirty((s) => s.delete(t.id));
-      }
 
-      if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
-        setSyncStatus('error');
-      } else {
-        setSyncStatus('synced');
-      }
+        const dirtyTabs = tabsRef.current.filter((t) => dirtyIdsRef.current.has(t.id));
+        for (const t of dirtyTabs) {
+          if (pendingDeletesRef.current.has(t.id)) {
+            mutateDirty((s) => s.delete(t.id));
+            continue;
+          }
+
+          const { error } = await client
+            .from('notes')
+            .upsert({
+              id: t.id,
+              user_id: currentUser.id,
+              title: t.title,
+              content: t.content,
+              language: t.language,
+              position: t.position,
+              updated_at: t.updated_at,
+              deleted_at: null,
+            });
+
+          if (error) break;
+          mutateDirty((s) => s.delete(t.id));
+        }
+
+        if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
+          setSyncStatus('error');
+        } else {
+          setSyncStatus('synced');
+        }
+      } while (flushAgainRef.current);
     } finally {
       isFlushingRef.current = false;
     }
   }, [mutateDirty, mutatePendingDeletes]);
 
-  // ---- Flush cloud best-effort saat pagehide ----
   useEffect(() => {
     const handler = () => {
       if (userRef.current) void flushSync();
@@ -260,7 +268,6 @@ export default function App() {
     return () => window.removeEventListener('pagehide', handler);
   }, [flushSync]);
 
-  // ---- Online/offline: online memicu resync penuh (fetch + merge + flush) ----
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
@@ -280,7 +287,6 @@ export default function App() {
     };
   }, [flushSync]);
 
-  // ---- Mobile: saat tab/app kembali ke foreground, cek status & resync ----
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -297,7 +303,6 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [flushSync]);
 
-  // ---- Auth session ----
   useEffect(() => {
     if (!supabase) return;
 
@@ -314,9 +319,6 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // ---- Load + merge cloud, langganan realtime ----
-  // Dependensi pakai userId (bukan objek user) agar token refresh tidak
-  // memicu refetch + resubscribe. Pending deletes difilter dari cloud.
   const userId = user?.id ?? null;
 
   useEffect(() => {
@@ -346,17 +348,31 @@ export default function App() {
             if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
               const incoming = payload.new as NoteTab;
 
-              // Abaikan event untuk note yang sedang antre delete
-              if (pendingDeletesRef.current.has(incoming.id)) {
+              if (incoming.deleted_at) {
+                const local = tabsRef.current.find((t) => t.id === incoming.id);
+                const deletedTime = new Date(incoming.deleted_at).getTime();
+
+                if (local && new Date(local.updated_at).getTime() > deletedTime) {
+                  mutateDirty((s) => s.add(local.id));
+                  return;
+                }
+
+                mutateDirty((s) => s.delete(incoming.id));
+                mutatePendingDeletes((s) => s.delete(incoming.id));
+                setTabs((prev) => {
+                  const filtered = prev.filter((t) => t.id !== incoming.id);
+                  return filtered.length > 0 ? filtered : [createDefaultTab(1)];
+                });
                 return;
               }
+
+              if (pendingDeletesRef.current.has(incoming.id)) return;
 
               const local = tabsRef.current.find((t) => t.id === incoming.id);
               if (local) {
                 const incomingTime = new Date(incoming.updated_at).getTime();
                 const localTime = new Date(local.updated_at).getTime();
 
-                // Echo detection tahan terhadap pemotongan presisi timestamp
                 const isSamePayload =
                   incoming.title === local.title &&
                   incoming.content === local.content &&
@@ -368,18 +384,16 @@ export default function App() {
                   return;
                 }
 
-                if (incomingTime <= localTime) {
-                  // Lokal lebih baru -> abaikan data lama
-                  return;
-                }
+                if (incomingTime <= localTime) return;
 
-                // Perubahan dari perangkat lain yang lebih baru -> terima
                 mutateDirty((s) => s.delete(incoming.id));
                 setTabs((prev) =>
-                  prev.map((t) => (t.id === incoming.id ? { ...t, ...incoming } : t))
+                  prev.map((t) =>
+                    t.id === incoming.id ? { ...t, ...incoming, deleted_at: null } : t
+                  )
                 );
               } else {
-                setTabs((prev) => [...prev, incoming]);
+                setTabs((prev) => [...prev, { ...incoming, deleted_at: null }]);
               }
             } else if (payload.eventType === 'DELETE') {
               const deletedId = payload.old?.id as string | undefined;
@@ -397,7 +411,6 @@ export default function App() {
     const loadAndMergeNotes = async () => {
       if (!isMounted) return;
 
-      // Offline: jangan fetch sia-sia; subscribe tetap disiapkan
       if (!navigator.onLine) {
         setSyncStatus('offline');
         setupRealtime();
@@ -422,7 +435,6 @@ export default function App() {
       const existingCloud = (cloudNotes || []) as NoteTab[];
       const cloudById = new Map(existingCloud.map((n) => [n.id, n]));
 
-      // Buang note yang sedang antre delete agar tidak "hidup lagi"
       for (const id of pendingDeletesRef.current) {
         cloudById.delete(id);
       }
@@ -430,36 +442,50 @@ export default function App() {
       const merged: NoteTab[] = [];
 
       for (const t of tabsRef.current) {
-        // Jika tab lokal sedang antre delete, jangan dimasukkan ke merged
         if (pendingDeletesRef.current.has(t.id)) continue;
 
         const cloud = cloudById.get(t.id);
         if (cloud) {
           cloudById.delete(t.id);
+
+          if (cloud.deleted_at) {
+            const deletedTime = new Date(cloud.deleted_at).getTime();
+            const localTime = new Date(t.updated_at).getTime();
+
+            if (localTime > deletedTime) {
+              merged.push({ ...t, deleted_at: null });
+              mutateDirty((s) => s.add(t.id));
+            } else {
+              mutateDirty((s) => s.delete(t.id));
+            }
+            continue;
+          }
+
           if (new Date(t.updated_at) > new Date(cloud.updated_at)) {
-            // Lokal lebih baru (mis. edit saat offline) -> lokal menang, upload ulang
-            merged.push(t);
+            merged.push({ ...t, deleted_at: null });
             mutateDirty((s) => s.add(t.id));
           } else {
-            merged.push(cloud);
+            merged.push({ ...cloud, deleted_at: null });
           }
         } else if (t.content.trim().length > 0 && t.title !== 'welcome.md') {
-          // Hanya di lokal dan punya isi -> upload (welcome.md & tab kosong tidak)
-          merged.push(t);
+          merged.push({ ...t, deleted_at: null });
           mutateDirty((s) => s.add(t.id));
         } else {
-          merged.push(t);
+          merged.push({ ...t, deleted_at: null });
         }
       }
-      merged.push(...cloudById.values()); // sisa cloud-only
-      merged.sort((a, b) => a.position - b.position);
 
+      for (const cloud of cloudById.values()) {
+        if (!cloud.deleted_at) {
+          merged.push({ ...cloud, deleted_at: null });
+        }
+      }
+
+      merged.sort((a, b) => a.position - b.position);
       setTabs(merged.length > 0 ? merged : [createDefaultTab(1)]);
 
-      // Subscribe SETELAH merge agar event realtime tidak tertimpa setTabs
       setupRealtime();
 
-      // Penting: pending deletes juga harus memicu flushSync!
       if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
         await flushSync();
       } else {
@@ -478,16 +504,14 @@ export default function App() {
       resyncRef.current = null;
       if (channel) client.removeChannel(channel);
     };
-  }, [userId, flushSync, mutateDirty]);
+  }, [userId, flushSync, mutateDirty, mutatePendingDeletes]);
 
-  // ---- Save: debounce per tab, offline -> tetap ditandai dirty & tersimpan lokal ----
   const scheduleCloudSave = useCallback(
     (tabToSave: NoteTab) => {
       const client = supabase;
       const currentUser = userRef.current;
       if (!client || !currentUser) return;
 
-      // Jika tab sedang antre delete, jangan jadwalkan upsert
       if (pendingDeletesRef.current.has(tabToSave.id)) return;
 
       mutateDirty((s) => s.add(tabToSave.id));
@@ -505,7 +529,6 @@ export default function App() {
       saveTimersRef.current[tabToSave.id] = setTimeout(async () => {
         delete saveTimersRef.current[tabToSave.id];
 
-        // Guard: jangan upsert jika tab sudah dihapus atau antre delete
         if (
           pendingDeletesRef.current.has(tabToSave.id) ||
           !tabsRef.current.some((t) => t.id === tabToSave.id)
@@ -514,7 +537,6 @@ export default function App() {
           return;
         }
 
-        // Ambil versi terbaru dari state lokal (bisa saja berubah selama debounce)
         const latest = tabsRef.current.find((t) => t.id === tabToSave.id);
         if (!latest) return;
 
@@ -526,12 +548,14 @@ export default function App() {
           language: latest.language,
           position: latest.position,
           updated_at: latest.updated_at,
+          deleted_at: null,
         });
 
         if (error) {
           setSyncStatus(navigator.onLine ? 'error' : 'offline');
-          return; // tetap dirty; flushSync mencoba ulang saat online
+          return;
         }
+
         mutateDirty((s) => s.delete(latest.id));
         setSyncStatus(
           dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0
@@ -549,6 +573,7 @@ export default function App() {
       ...activeTab,
       content: value,
       updated_at: new Date().toISOString(),
+      deleted_at: null,
     };
     setTabs((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
     scheduleCloudSave(updated);
@@ -564,7 +589,6 @@ export default function App() {
   const handleCloseTab = async (id: string) => {
     if (tabsRef.current.length <= 1) return;
 
-    // Batalkan timer save yang masih tertunda agar tidak resurrect note
     if (saveTimersRef.current[id]) {
       clearTimeout(saveTimersRef.current[id]);
       delete saveTimersRef.current[id];
@@ -579,25 +603,20 @@ export default function App() {
       setActiveTabId(nextActive.id);
     }
 
-    mutateDirty((s) => {
-      s.delete(id);
-    });
+    mutateDirty((s) => s.delete(id));
 
-    const client = supabase;
     const currentUser = userRef.current;
-    if (client && currentUser && navigator.onLine) {
-      const { error } = await client
-        .from('notes')
-        .delete()
-        .eq('id', id)
-        .eq('user_id', currentUser.id);
-      if (error) mutatePendingDeletes((s) => s.add(id)); // gagal -> antre
-    } else if (currentUser) {
-      mutatePendingDeletes((s) => s.add(id)); // offline -> antre (persisted)
+    if (currentUser) {
+      mutatePendingDeletes((s) => s.add(id));
+
+      if (navigator.onLine) {
+        void flushSync();
+      } else {
+        setSyncStatus('offline');
+      }
     }
   };
 
-  // Side effect di luar updater agar tidak dipanggil ganda oleh React
   const handleRenameTab = (id: string, newTitle: string) => {
     const target = tabsRef.current.find((t) => t.id === id);
     if (!target) return;
@@ -609,6 +628,7 @@ export default function App() {
         ? target.language
         : detectLanguageFromFilename(newTitle),
       updated_at: new Date().toISOString(),
+      deleted_at: null,
     };
 
     setTabs((prev) => prev.map((t) => (t.id === id ? updated : t)));
@@ -624,6 +644,7 @@ export default function App() {
       title: `copy-${target.title}`,
       position: tabsRef.current.length,
       updated_at: new Date().toISOString(),
+      deleted_at: null,
     };
     setTabs((prev) => [...prev, copy]);
     setActiveTabId(copy.id);
@@ -637,6 +658,7 @@ export default function App() {
       ...activeTab,
       language: lang,
       updated_at: new Date().toISOString(),
+      deleted_at: null,
     };
     setTabs((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
     scheduleCloudSave(updated);
@@ -649,10 +671,7 @@ export default function App() {
     }
 
     const reader = new FileReader();
-
-    reader.onerror = () => {
-      alert(`Gagal membaca file: ${file.name}`);
-    };
+    reader.onerror = () => alert(`Gagal membaca file: ${file.name}`);
 
     reader.onload = (e) => {
       const buffer = (e.target?.result as ArrayBuffer) || new ArrayBuffer(0);
@@ -681,6 +700,7 @@ export default function App() {
         language: detectLanguageFromFilename(file.name),
         position: tabsRef.current.length,
         updated_at: new Date().toISOString(),
+        deleted_at: null,
       };
       setTabs((prev) => [...prev, importedTab]);
       setActiveTabId(importedTab.id);
@@ -818,7 +838,6 @@ export default function App() {
       />
 
       <main className="flex-1 min-h-0 relative overflow-hidden select-text">
-        {/* key per tab: memastikan undo history tidak bocor antar-tab */}
         <CodeMirror
           key={activeTab?.id || 'none'}
           ref={editorRef}
