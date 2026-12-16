@@ -11,6 +11,7 @@ https://raw.githubusercontent.com/ach-santosi/CloudNote/main/package.json
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/postcss.config.js
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/App.tsx
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/components/AuthModal.tsx
+https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/components/ErrorBoundary.tsx
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/components/MobileAccessoryBar.tsx
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/components/StatusBar.tsx
 https://raw.githubusercontent.com/ach-santosi/CloudNote/main/src/components/TabBar.tsx
@@ -40,6 +41,7 @@ https://github.com/ach-santosi/CloudNote/blob/main/package.json
 https://github.com/ach-santosi/CloudNote/blob/main/postcss.config.js
 https://github.com/ach-santosi/CloudNote/blob/main/src/App.tsx
 https://github.com/ach-santosi/CloudNote/blob/main/src/components/AuthModal.tsx
+https://github.com/ach-santosi/CloudNote/blob/main/src/components/ErrorBoundary.tsx
 https://github.com/ach-santosi/CloudNote/blob/main/src/components/MobileAccessoryBar.tsx
 https://github.com/ach-santosi/CloudNote/blob/main/src/components/StatusBar.tsx
 https://github.com/ach-santosi/CloudNote/blob/main/src/components/TabBar.tsx
