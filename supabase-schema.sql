@@ -74,3 +74,30 @@ begin
     execute 'alter publication supabase_realtime add table public.notes';
   end if;
 end $$;
+-- ============================================================
+-- 9) Jadwal pembersihan tombstone otomatis (pg_cron)
+-- ============================================================
+create extension if not exists pg_cron;
+
+do $$
+declare
+  job_id bigint;
+begin
+  select jobid into job_id
+  from cron.job
+  where jobname = 'cleanup-old-note-tombstones';
+
+  if job_id is not null then
+    perform cron.unschedule(job_id);
+  end if;
+end $$;
+
+select cron.schedule(
+  'cleanup-old-note-tombstones',
+  '0 3 * * *',
+  $$
+  delete from public.notes
+  where deleted_at is not null
+    and deleted_at < now() - interval '30 days';
+  $$
+);
