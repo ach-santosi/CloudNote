@@ -1,0 +1,704 @@
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import CodeMirror, { ReactCodeMirrorRef } from '@uiw/react-codemirror';
+import { githubDark, githubLight } from '@uiw/codemirror-theme-github';
+import { EditorView } from '@codemirror/view';
+import { openSearchPanel } from '@codemirror/search';
+import { undo, redo } from '@codemirror/commands';
+import { User } from '@supabase/supabase-js';
+
+import { NoteTab, SyncStatus, ThemeMode, LanguageId } from './types';
+import { detectLanguageFromFilename, getLanguageExtension } from './utils/languages';
+import { generateId } from './utils/id';
+import { supabase } from './lib/supabase';
+import { Toolbar } from './components/Toolbar';
+import { TabBar } from './components/TabBar';
+import { MobileAccessoryBar } from './components/MobileAccessoryBar';
+import { StatusBar } from './components/StatusBar';
+import { AuthModal } from './components/AuthModal';
+
+const LOCAL_STORAGE_KEY = 'cloudpad_tabs_v1';
+const ACTIVE_TAB_KEY = 'cloudpad_active_tab_v1';
+const THEME_KEY = 'cloudpad_theme_v1';
+const MANUAL_LANG_KEY = 'cloudpad_manual_lang_v1';
+const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
+
+const createDefaultTab = (index = 1): NoteTab => ({
+  id: generateId(),
+  title: index === 1 ? 'welcome.md' : `untitled-${index}.txt`,
+  content:
+    index === 1
+      ? `# Selamat Datang di CloudPad++\n\nEditor teks & kode modern bergaya Notepad++ dengan sinkronisasi lintas perangkat.\n\n- Klik **Sync Login** di pojok kanan atas untuk menyinkronkan catatan ke Laptop, iPad, dan HP.\n- Klik dua kali pada judul tab untuk mengganti nama (ekstensi seperti \`.js\`, \`.py\`, \`.json\` otomatis mengaktifkan syntax highlighting).\n`
+      : '',
+  language: index === 1 ? 'markdown' : 'plaintext',
+  position: index - 1,
+  updated_at: new Date().toISOString(),
+});
+
+const isLikelyBinary = (bytes: Uint8Array): boolean => {
+  const scan = Math.min(bytes.length, 8000);
+  for (let i = 0; i < scan; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+};
+
+export default function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === 'light' ? 'light' : 'dark';
+  });
+
+  const [tabs, setTabs] = useState<NoteTab[]>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return [createDefaultTab(1)];
+  });
+
+  const [activeTabId, setActiveTabId] = useState<string>(() => {
+    return localStorage.getItem(ACTIVE_TAB_KEY) || '';
+  });
+
+  const [wordWrap, setWordWrap] = useState(true);
+  const [fontSize, setFontSize] = useState(14);
+  const [cursorStats, setCursorStats] = useState({ line: 1, col: 1, selected: 0 });
+
+  const [user, setUser] = useState<User | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('guest');
+  const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
+  const [dirtyIds, setDirtyIds] = useState<string[]>([]);
+
+  const editorRef = useRef<ReactCodeMirrorRef>(null);
+  const saveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const dirtyIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletesRef = useRef<Set<string>>(new Set());
+  const manualLangRef = useRef<Record<string, boolean>>({});
+  const tabsRef = useRef<NoteTab[]>(tabs);
+  const userRef = useRef<User | null>(null);
+
+  const activeTab = useMemo(() => {
+    return tabs.find((t) => t.id === activeTabId) || tabs[0];
+  }, [tabs, activeTabId]);
+
+  // ---- Ref mirrors agar callback tidak menangkap state basi ----
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
+
+  useEffect(() => {
+    userRef.current = user;
+    if (!user) {
+      dirtyIdsRef.current.clear();
+      setDirtyIds([]);
+    }
+  }, [user]);
+
+  // ---- Bahasa yang dipilih manual tidak boleh ditimpa saat rename ----
+  useEffect(() => {
+    try {
+      manualLangRef.current = JSON.parse(localStorage.getItem(MANUAL_LANG_KEY) || '{}');
+    } catch {
+      manualLangRef.current = {};
+    }
+  }, []);
+
+  const markManualLanguage = (id: string) => {
+    manualLangRef.current[id] = true;
+    try {
+      localStorage.setItem(MANUAL_LANG_KEY, JSON.stringify(manualLangRef.current));
+    } catch {}
+  };
+
+  // ---- Mutator dirty set (ref + state agar UI ikut refresh) ----
+  const mutateDirty = useCallback((fn: (s: Set<string>) => void) => {
+    fn(dirtyIdsRef.current);
+    setDirtyIds(Array.from(dirtyIdsRef.current));
+  }, []);
+
+  useEffect(() => {
+    if (activeTab && activeTab.id !== activeTabId) {
+      setActiveTabId(activeTab.id);
+    }
+  }, [activeTab, activeTabId]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
+
+  // ---- Persist localStorage: debounce + flush saat pagehide (bukan tiap keystroke) ----
+  useEffect(() => {
+    const write = () => {
+      try {
+        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(tabsRef.current));
+      } catch {}
+    };
+    const timer = setTimeout(write, 400);
+    window.addEventListener('pagehide', write);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('pagehide', write);
+    };
+  }, [tabs]);
+
+  useEffect(() => {
+    if (activeTabId) localStorage.setItem(ACTIVE_TAB_KEY, activeTabId);
+  }, [activeTabId]);
+
+  // ---- Bersihkan timer saat unmount ----
+  useEffect(() => {
+    const timers = saveTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((t) => clearTimeout(t));
+    };
+  }, []);
+
+  // ---- Flush: kirim semua perubahan yang belum tersinkron (delete + upsert) ----
+  const flushSync = useCallback(async () => {
+    const client = supabase;
+    const currentUser = userRef.current;
+    if (!client || !currentUser || !navigator.onLine) return;
+
+    setSyncStatus('syncing');
+
+    for (const id of Array.from(pendingDeletesRef.current)) {
+      const { error } = await client
+        .from('notes')
+        .delete()
+        .eq('id', id)
+        .eq('user_id', currentUser.id);
+      if (error) break; // jaringan bermasalah, coba lagi saat event online berikutnya
+      pendingDeletesRef.current.delete(id);
+    }
+
+    const dirtyTabs = tabsRef.current.filter((t) => dirtyIdsRef.current.has(t.id));
+    for (const t of dirtyTabs) {
+      const { error } = await client
+        .from('notes')
+        .upsert({
+          id: t.id,
+          user_id: currentUser.id,
+          title: t.title,
+          content: t.content,
+          language: t.language,
+          position: t.position,
+          updated_at: t.updated_at,
+        });
+      if (error) break;
+      mutateDirty((s) => s.delete(t.id));
+    }
+
+    if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
+      setSyncStatus('error');
+    } else {
+      setSyncStatus('synced');
+    }
+  }, [mutateDirty]);
+
+  // ---- Online/offline: event online benar-benar memicu sinkronisasi ulang ----
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      if (userRef.current) flushSync();
+    };
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [flushSync]);
+
+  // ---- Auth session ----
+  useEffect(() => {
+    if (!supabase) return;
+
+    supabase.auth.getSession().then(({ data }) => {
+      setUser(data.session?.user ?? null);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+    });
+
+    return () => subscription.unsubscribe();
+  }, []);
+
+  // ---- Load + merge cloud, langganan realtime ----
+  useEffect(() => {
+    const client = supabase;
+    if (!client || !user) {
+      setSyncStatus('guest');
+      return;
+    }
+
+    let isMounted = true;
+
+    const loadAndMergeNotes = async () => {
+      setSyncStatus(navigator.onLine ? 'syncing' : 'offline');
+      const { data: cloudNotes, error } = await client
+        .from('notes')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('position', { ascending: true });
+
+      if (!isMounted) return;
+      if (error) {
+        console.error('Failed to fetch notes:', error);
+        setSyncStatus('error');
+        return;
+      }
+
+      const existingCloud = (cloudNotes || []) as NoteTab[];
+      const cloudById = new Map(existingCloud.map((n) => [n.id, n]));
+      const merged: NoteTab[] = [];
+
+      for (const t of tabsRef.current) {
+        const cloud = cloudById.get(t.id);
+        if (cloud) {
+          cloudById.delete(t.id);
+          if (new Date(t.updated_at) > new Date(cloud.updated_at)) {
+            // Lokal lebih baru (mis. edit saat offline) -> lokal menang, upload ulang
+            merged.push(t);
+            mutateDirty((s) => s.add(t.id));
+          } else {
+            merged.push(cloud);
+          }
+        } else if (t.content.trim().length > 0 && t.title !== 'welcome.md') {
+          // Hanya di lokal dan punya isi -> upload (welcome.md & tab kosong tidak)
+          merged.push(t);
+          mutateDirty((s) => s.add(t.id));
+        } else {
+          merged.push(t);
+        }
+      }
+      merged.push(...cloudById.values()); // sisa cloud-only
+      merged.sort((a, b) => a.position - b.position);
+
+      setTabs(merged);
+
+      if (dirtyIdsRef.current.size > 0) {
+        await flushSync();
+      } else {
+        setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+      }
+    };
+
+    loadAndMergeNotes();
+
+    const channel = client
+      .channel(`notes-sync-${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notes',
+          filter: `user_id=eq.${user.id}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const incoming = payload.new as NoteTab;
+            const local = tabsRef.current.find((t) => t.id === incoming.id);
+            if (local) {
+              const incomingTime = new Date(incoming.updated_at).getTime();
+              const localTime = new Date(local.updated_at).getTime();
+              if (incomingTime < localTime) {
+                // Lokal lebih baru -> abaikan data lama, lokal akan tersave
+                return;
+              }
+              if (incomingTime === localTime) {
+                // Echo dari save sendiri -> tandai bersih
+                mutateDirty((s) => s.delete(incoming.id));
+                return;
+              }
+              // Perubahan dari perangkat lain yang lebih baru -> terima
+              mutateDirty((s) => s.delete(incoming.id));
+              setTabs((prev) =>
+                prev.map((t) => (t.id === incoming.id ? { ...t, ...incoming } : t))
+              );
+            } else {
+              setTabs((prev) => [...prev, incoming]);
+            }
+          } else if (payload.eventType === 'DELETE') {
+            const deletedId = payload.old?.id as string | undefined;
+            if (!deletedId || pendingDeletesRef.current.has(deletedId)) return;
+            setTabs((prev) => {
+              const filtered = prev.filter((t) => t.id !== deletedId);
+              return filtered.length > 0 ? filtered : [createDefaultTab(1)];
+            });
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      isMounted = false;
+      client.removeChannel(channel);
+    };
+  }, [user, flushSync, mutateDirty]);
+
+  // ---- Save: debounce per tab, offline -> tetap ditandai dirty & tersimpan lokal ----
+  const scheduleCloudSave = useCallback(
+    (tabToSave: NoteTab) => {
+      const client = supabase;
+      const currentUser = userRef.current;
+      if (!client || !currentUser) return;
+
+      mutateDirty((s) => s.add(tabToSave.id));
+
+      if (!navigator.onLine) {
+        setSyncStatus('offline');
+        return;
+      }
+
+      setSyncStatus('syncing');
+      if (saveTimersRef.current[tabToSave.id]) {
+        clearTimeout(saveTimersRef.current[tabToSave.id]);
+      }
+
+      saveTimersRef.current[tabToSave.id] = setTimeout(async () => {
+        const { error } = await client.from('notes').upsert({
+          id: tabToSave.id,
+          user_id: currentUser.id,
+          title: tabToSave.title,
+          content: tabToSave.content,
+          language: tabToSave.language,
+          position: tabToSave.position,
+          updated_at: tabToSave.updated_at,
+        });
+
+        if (error) {
+          setSyncStatus(navigator.onLine ? 'error' : 'offline');
+          return; // tetap dirty; flushSync mencoba ulang saat online
+        }
+        mutateDirty((s) => s.delete(tabToSave.id));
+        setSyncStatus(dirtyIdsRef.current.size > 0 ? 'syncing' : 'synced');
+      }, 800);
+    },
+    [mutateDirty]
+  );
+
+  const handleContentChange = (value: string) => {
+    if (!activeTab) return;
+    const updated: NoteTab = {
+      ...activeTab,
+      content: value,
+      updated_at: new Date().toISOString(),
+    };
+    setTabs((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    scheduleCloudSave(updated);
+  };
+
+  const handleNewTab = () => {
+    const newTab = createDefaultTab(tabsRef.current.length + 1);
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
+    scheduleCloudSave(newTab);
+  };
+
+  const handleCloseTab = async (id: string) => {
+    if (tabsRef.current.length <= 1) return;
+    const idx = tabsRef.current.findIndex((t) => t.id === id);
+    const nextTabs = tabsRef.current.filter((t) => t.id !== id);
+    setTabs(nextTabs);
+
+    if (activeTabId === id) {
+      const nextActive = nextTabs[Math.max(0, idx - 1)];
+      setActiveTabId(nextActive.id);
+    }
+
+    mutateDirty((s) => {
+      s.delete(id);
+    });
+
+    const client = supabase;
+    const currentUser = userRef.current;
+    if (client && currentUser && navigator.onLine) {
+      const { error } = await client
+        .from('notes')
+        .delete()
+        .eq('id', id)
+        .eq('user_id', currentUser.id);
+      if (error) pendingDeletesRef.current.add(id); // gagal -> antre, coba saat online
+    } else if (currentUser) {
+      pendingDeletesRef.current.add(id); // offline -> antre
+    }
+  };
+
+  const handleRenameTab = (id: string, newTitle: string) => {
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.id !== id) return t;
+        const updated: NoteTab = {
+          ...t,
+          title: newTitle,
+          // Jangan timpa pilihan bahasa manual pengguna
+          language: manualLangRef.current[id] ? t.language : detectLanguageFromFilename(newTitle),
+          updated_at: new Date().toISOString(),
+        };
+        scheduleCloudSave(updated);
+        return updated;
+      })
+    );
+  };
+
+  const handleDuplicateTab = (id: string) => {
+    const target = tabsRef.current.find((t) => t.id === id);
+    if (!target) return;
+    const copy: NoteTab = {
+      ...target,
+      id: generateId(),
+      title: `copy-${target.title}`,
+      position: tabsRef.current.length,
+      updated_at: new Date().toISOString(),
+    };
+    setTabs((prev) => [...prev, copy]);
+    setActiveTabId(copy.id);
+    scheduleCloudSave(copy);
+  };
+
+  const handleChangeLanguage = (lang: LanguageId) => {
+    if (!activeTab) return;
+    markManualLanguage(activeTab.id);
+    const updated: NoteTab = {
+      ...activeTab,
+      language: lang,
+      updated_at: new Date().toISOString(),
+    };
+    setTabs((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    scheduleCloudSave(updated);
+  };
+
+  const handleImportFile = (file: File) => {
+    if (file.size > MAX_FILE_SIZE) {
+      alert(`File terlalu besar (maksimal ${MAX_FILE_SIZE / 1024 / 1024} MB): ${file.name}`);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const buffer = (e.target?.result as ArrayBuffer) || new ArrayBuffer(0);
+      const bytes = new Uint8Array(buffer);
+
+      // Deteksi file biner: jangan rusakkan sebagai teks tanpa persetujuan
+      if (isLikelyBinary(bytes)) {
+        const ok = confirm(
+          `"${file.name}" tampaknya berisi data biner. Membukanya sebagai teks dapat merusak isinya. Tetap buka?`
+        );
+        if (!ok) return;
+      }
+
+      const text = new TextDecoder('utf-8').decode(bytes);
+      const importedTab: NoteTab = {
+        id: generateId(),
+        title: file.name,
+        content: text,
+        language: detectLanguageFromFilename(file.name),
+        position: tabsRef.current.length,
+        updated_at: new Date().toISOString(),
+      };
+      setTabs((prev) => [...prev, importedTab]);
+      setActiveTabId(importedTab.id);
+      scheduleCloudSave(importedTab);
+    };
+    reader.readAsArrayBuffer(file);
+  };
+
+  const handleExportFile = () => {
+    if (!activeTab) return;
+    const blob = new Blob([activeTab.content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = activeTab.title || 'note.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const getView = () => editorRef.current?.view;
+
+  const handleOpenSearch = () => {
+    const view = getView();
+    if (view) {
+      view.focus();
+      openSearchPanel(view);
+    }
+  };
+
+  const handleUndo = () => {
+    const view = getView();
+    if (view) undo(view);
+  };
+
+  const handleRedo = () => {
+    const view = getView();
+    if (view) redo(view);
+  };
+
+  const handleInsertText = (text: string, cursorOffset = 0) => {
+    const view = getView();
+    if (!view) return;
+    view.focus();
+    const { from, to } = view.state.selection.main;
+    view.dispatch({
+      changes: { from, to, insert: text },
+      selection: { anchor: from + text.length + cursorOffset },
+    });
+  };
+
+  const handleTransformCase = (type: 'upper' | 'lower' | 'title') => {
+    const view = getView();
+    if (!view) return;
+    const { from, to } = view.state.selection.main;
+    if (from === to) return;
+    const selectedText = view.state.sliceDoc(from, to);
+
+    let transformed = selectedText;
+    if (type === 'upper') transformed = selectedText.toUpperCase();
+    if (type === 'lower') transformed = selectedText.toLowerCase();
+    if (type === 'title') {
+      transformed = selectedText.replace(
+        /\w\S*/g,
+        (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()
+      );
+    }
+
+    view.dispatch({
+      changes: { from, to, insert: transformed },
+      selection: { anchor: from, head: from + transformed.length },
+    });
+  };
+
+  const handleLogout = async () => {
+    Object.values(saveTimersRef.current).forEach((t) => clearTimeout(t));
+    saveTimersRef.current = {};
+    dirtyIdsRef.current.clear();
+    pendingDeletesRef.current.clear();
+    setDirtyIds([]);
+    if (supabase) await supabase.auth.signOut();
+    setUser(null);
+    setSyncStatus('guest');
+  };
+
+  const extensions = useMemo(() => {
+    const base = [
+      ...getLanguageExtension(activeTab?.language || 'plaintext'),
+      EditorView.theme({
+        '&': { fontSize: `${fontSize}px` },
+        '.cm-gutters': { fontSize: `${fontSize}px` },
+      }),
+    ];
+    if (wordWrap) {
+      base.push(EditorView.lineWrapping);
+    }
+    return base;
+  }, [activeTab?.language, wordWrap, fontSize]);
+
+  const totalLines = useMemo(() => {
+    return (activeTab?.content || '').split('\n').length;
+  }, [activeTab?.content]);
+
+  return (
+    <div className="flex flex-col h-[100dvh] w-full bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 overflow-hidden">
+      <Toolbar
+        theme={theme}
+        onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        wordWrap={wordWrap}
+        onToggleWordWrap={() => setWordWrap(!wordWrap)}
+        fontSize={fontSize}
+        onZoomIn={() => setFontSize((s) => Math.min(28, s + 1))}
+        onZoomOut={() => setFontSize((s) => Math.max(10, s - 1))}
+        onNewTab={handleNewTab}
+        onImportFile={handleImportFile}
+        onExportFile={handleExportFile}
+        onOpenSearch={handleOpenSearch}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onTransformCase={handleTransformCase}
+        userEmail={user?.email ?? null}
+        onOpenAuth={() => setAuthModalOpen(true)}
+        onLogout={handleLogout}
+      />
+
+      <TabBar
+        tabs={tabs}
+        activeTabId={activeTab?.id || ''}
+        dirtyIds={dirtyIds}
+        onSelectTab={setActiveTabId}
+        onNewTab={handleNewTab}
+        onCloseTab={handleCloseTab}
+        onRenameTab={handleRenameTab}
+        onDuplicateTab={handleDuplicateTab}
+      />
+
+      <main className="flex-1 min-h-0 relative overflow-hidden select-text">
+        {/* key per tab: memastikan undo history tidak bocor antar-tab */}
+        <CodeMirror
+          key={activeTab?.id || 'none'}
+          ref={editorRef}
+          value={activeTab?.content || ''}
+          height="100%"
+          className="h-full"
+          theme={theme === 'dark' ? githubDark : githubLight}
+          extensions={extensions}
+          onChange={handleContentChange}
+          onUpdate={(viewUpdate) => {
+            if (viewUpdate.selectionSet || viewUpdate.docChanged) {
+              const state = viewUpdate.state;
+              const sel = state.selection.main;
+              const lineObj = state.doc.lineAt(sel.head);
+              setCursorStats({
+                line: lineObj.number,
+                col: sel.head - lineObj.from + 1,
+                selected: Math.abs(sel.to - sel.from),
+              });
+            }
+          }}
+          basicSetup={{
+            lineNumbers: true,
+            highlightActiveLine: true,
+            highlightActiveLineGutter: true,
+            bracketMatching: true,
+            closeBrackets: true,
+            foldGutter: true,
+            autocompletion: true,
+            searchKeymap: true,
+          }}
+        />
+      </main>
+
+      <MobileAccessoryBar
+        onInsertText={handleInsertText}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onOpenSearch={handleOpenSearch}
+      />
+
+      <StatusBar
+        line={cursorStats.line}
+        col={cursorStats.col}
+        selectedChars={cursorStats.selected}
+        totalLines={totalLines}
+        totalChars={(activeTab?.content || '').length}
+        language={activeTab?.language || 'plaintext'}
+        onChangeLanguage={handleChangeLanguage}
+        syncStatus={isOnline ? syncStatus : user ? 'offline' : 'guest'}
+      />
+
+      <AuthModal isOpen={authModalOpen} onClose={() => setAuthModalOpen(false)} />
+    </div>
+  );
+}
