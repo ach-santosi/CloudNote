@@ -18,6 +18,7 @@ export interface NoteTab {
   language: LanguageId;
   position: number;
   updated_at: string;
+  deleted_at?: string | null;
 }
 
 export type SyncStatus = 'guest' | 'synced' | 'syncing' | 'offline' | 'error';
