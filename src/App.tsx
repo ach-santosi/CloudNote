@@ -221,6 +221,11 @@ export default function App() {
 
       const dirtyTabs = tabsRef.current.filter((t) => dirtyIdsRef.current.has(t.id));
       for (const t of dirtyTabs) {
+        // Jangan upsert jika tab ternyata sudah dihapus/antre delete
+        if (pendingDeletesRef.current.has(t.id)) {
+          mutateDirty((s) => s.delete(t.id));
+          continue;
+        }
         const { error } = await client
           .from('notes')
           .upsert({
@@ -275,6 +280,23 @@ export default function App() {
     };
   }, [flushSync]);
 
+  // ---- Mobile: saat tab/app kembali ke foreground, cek status & resync ----
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setIsOnline(navigator.onLine);
+        if (!userRef.current) return;
+        if (resyncRef.current) {
+          void resyncRef.current();
+        } else {
+          void flushSync();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [flushSync]);
+
   // ---- Auth session ----
   useEffect(() => {
     if (!supabase) return;
@@ -323,6 +345,12 @@ export default function App() {
           (payload) => {
             if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
               const incoming = payload.new as NoteTab;
+
+              // Abaikan event untuk note yang sedang antre delete
+              if (pendingDeletesRef.current.has(incoming.id)) {
+                return;
+              }
+
               const local = tabsRef.current.find((t) => t.id === incoming.id);
               if (local) {
                 const incomingTime = new Date(incoming.updated_at).getTime();
@@ -402,6 +430,9 @@ export default function App() {
       const merged: NoteTab[] = [];
 
       for (const t of tabsRef.current) {
+        // Jika tab lokal sedang antre delete, jangan dimasukkan ke merged
+        if (pendingDeletesRef.current.has(t.id)) continue;
+
         const cloud = cloudById.get(t.id);
         if (cloud) {
           cloudById.delete(t.id);
@@ -423,12 +454,13 @@ export default function App() {
       merged.push(...cloudById.values()); // sisa cloud-only
       merged.sort((a, b) => a.position - b.position);
 
-      setTabs(merged);
+      setTabs(merged.length > 0 ? merged : [createDefaultTab(1)]);
 
       // Subscribe SETELAH merge agar event realtime tidak tertimpa setTabs
       setupRealtime();
 
-      if (dirtyIdsRef.current.size > 0) {
+      // Penting: pending deletes juga harus memicu flushSync!
+      if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
         await flushSync();
       } else {
         setSyncStatus(navigator.onLine ? 'synced' : 'offline');
@@ -455,6 +487,9 @@ export default function App() {
       const currentUser = userRef.current;
       if (!client || !currentUser) return;
 
+      // Jika tab sedang antre delete, jangan jadwalkan upsert
+      if (pendingDeletesRef.current.has(tabToSave.id)) return;
+
       mutateDirty((s) => s.add(tabToSave.id));
 
       if (!navigator.onLine) {
@@ -468,22 +503,41 @@ export default function App() {
       }
 
       saveTimersRef.current[tabToSave.id] = setTimeout(async () => {
+        delete saveTimersRef.current[tabToSave.id];
+
+        // Guard: jangan upsert jika tab sudah dihapus atau antre delete
+        if (
+          pendingDeletesRef.current.has(tabToSave.id) ||
+          !tabsRef.current.some((t) => t.id === tabToSave.id)
+        ) {
+          mutateDirty((s) => s.delete(tabToSave.id));
+          return;
+        }
+
+        // Ambil versi terbaru dari state lokal (bisa saja berubah selama debounce)
+        const latest = tabsRef.current.find((t) => t.id === tabToSave.id);
+        if (!latest) return;
+
         const { error } = await client.from('notes').upsert({
-          id: tabToSave.id,
+          id: latest.id,
           user_id: currentUser.id,
-          title: tabToSave.title,
-          content: tabToSave.content,
-          language: tabToSave.language,
-          position: tabToSave.position,
-          updated_at: tabToSave.updated_at,
+          title: latest.title,
+          content: latest.content,
+          language: latest.language,
+          position: latest.position,
+          updated_at: latest.updated_at,
         });
 
         if (error) {
           setSyncStatus(navigator.onLine ? 'error' : 'offline');
           return; // tetap dirty; flushSync mencoba ulang saat online
         }
-        mutateDirty((s) => s.delete(tabToSave.id));
-        setSyncStatus(dirtyIdsRef.current.size > 0 ? 'syncing' : 'synced');
+        mutateDirty((s) => s.delete(latest.id));
+        setSyncStatus(
+          dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0
+            ? 'syncing'
+            : 'synced'
+        );
       }, 800);
     },
     [mutateDirty]
@@ -509,6 +563,13 @@ export default function App() {
 
   const handleCloseTab = async (id: string) => {
     if (tabsRef.current.length <= 1) return;
+
+    // Batalkan timer save yang masih tertunda agar tidak resurrect note
+    if (saveTimersRef.current[id]) {
+      clearTimeout(saveTimersRef.current[id]);
+      delete saveTimersRef.current[id];
+    }
+
     const idx = tabsRef.current.findIndex((t) => t.id === id);
     const nextTabs = tabsRef.current.filter((t) => t.id !== id);
     setTabs(nextTabs);
