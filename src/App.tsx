@@ -20,6 +20,7 @@ const LOCAL_STORAGE_KEY = 'cloudpad_tabs_v1';
 const ACTIVE_TAB_KEY = 'cloudpad_active_tab_v1';
 const THEME_KEY = 'cloudpad_theme_v1';
 const MANUAL_LANG_KEY = 'cloudpad_manual_lang_v1';
+const PENDING_DELETES_KEY = 'cloudpad_pending_deletes_v1';
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
 
 const createDefaultTab = (index = 1): NoteTab => ({
@@ -77,6 +78,7 @@ export default function App() {
   const saveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const dirtyIdsRef = useRef<Set<string>>(new Set());
   const pendingDeletesRef = useRef<Set<string>>(new Set());
+  const isFlushingRef = useRef(false);
   const manualLangRef = useRef<Record<string, boolean>>({});
   const tabsRef = useRef<NoteTab[]>(tabs);
   const userRef = useRef<User | null>(null);
@@ -107,6 +109,17 @@ export default function App() {
     }
   }, []);
 
+  // ---- Restore antrean delete dari localStorage ----
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(PENDING_DELETES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) pendingDeletesRef.current = new Set(parsed);
+      }
+    } catch {}
+  }, []);
+
   const markManualLanguage = (id: string) => {
     manualLangRef.current[id] = true;
     try {
@@ -118,6 +131,17 @@ export default function App() {
   const mutateDirty = useCallback((fn: (s: Set<string>) => void) => {
     fn(dirtyIdsRef.current);
     setDirtyIds(Array.from(dirtyIdsRef.current));
+  }, []);
+
+  // ---- Mutator pending deletes (ref + persist ke localStorage) ----
+  const mutatePendingDeletes = useCallback((fn: (s: Set<string>) => void) => {
+    fn(pendingDeletesRef.current);
+    try {
+      localStorage.setItem(
+        PENDING_DELETES_KEY,
+        JSON.stringify(Array.from(pendingDeletesRef.current))
+      );
+    } catch {}
   }, []);
 
   useEffect(() => {
@@ -136,7 +160,7 @@ export default function App() {
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
 
-  // ---- Persist localStorage: debounce + flush saat pagehide (bukan tiap keystroke) ----
+  // ---- Persist localStorage: debounce + flush saat pagehide ----
   useEffect(() => {
     const write = () => {
       try {
@@ -164,46 +188,62 @@ export default function App() {
   }, []);
 
   // ---- Flush: kirim semua perubahan yang belum tersinkron (delete + upsert) ----
+  // Mutex via isFlushingRef mencegah dua flush paralel.
   const flushSync = useCallback(async () => {
-    const client = supabase;
-    const currentUser = userRef.current;
-    if (!client || !currentUser || !navigator.onLine) return;
+    if (isFlushingRef.current) return;
+    isFlushingRef.current = true;
+    try {
+      const client = supabase;
+      const currentUser = userRef.current;
+      if (!client || !currentUser || !navigator.onLine) return;
 
-    setSyncStatus('syncing');
+      setSyncStatus('syncing');
 
-    for (const id of Array.from(pendingDeletesRef.current)) {
-      const { error } = await client
-        .from('notes')
-        .delete()
-        .eq('id', id)
-        .eq('user_id', currentUser.id);
-      if (error) break; // jaringan bermasalah, coba lagi saat event online berikutnya
-      pendingDeletesRef.current.delete(id);
+      for (const id of Array.from(pendingDeletesRef.current)) {
+        const { error } = await client
+          .from('notes')
+          .delete()
+          .eq('id', id)
+          .eq('user_id', currentUser.id);
+        if (error) break; // jaringan bermasalah, coba lagi saat event online berikutnya
+        mutatePendingDeletes((s) => s.delete(id));
+      }
+
+      const dirtyTabs = tabsRef.current.filter((t) => dirtyIdsRef.current.has(t.id));
+      for (const t of dirtyTabs) {
+        const { error } = await client
+          .from('notes')
+          .upsert({
+            id: t.id,
+            user_id: currentUser.id,
+            title: t.title,
+            content: t.content,
+            language: t.language,
+            position: t.position,
+            updated_at: t.updated_at,
+          });
+        if (error) break;
+        mutateDirty((s) => s.delete(t.id));
+      }
+
+      if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
+        setSyncStatus('error');
+      } else {
+        setSyncStatus('synced');
+      }
+    } finally {
+      isFlushingRef.current = false;
     }
+  }, [mutateDirty, mutatePendingDeletes]);
 
-    const dirtyTabs = tabsRef.current.filter((t) => dirtyIdsRef.current.has(t.id));
-    for (const t of dirtyTabs) {
-      const { error } = await client
-        .from('notes')
-        .upsert({
-          id: t.id,
-          user_id: currentUser.id,
-          title: t.title,
-          content: t.content,
-          language: t.language,
-          position: t.position,
-          updated_at: t.updated_at,
-        });
-      if (error) break;
-      mutateDirty((s) => s.delete(t.id));
-    }
-
-    if (dirtyIdsRef.current.size > 0 || pendingDeletesRef.current.size > 0) {
-      setSyncStatus('error');
-    } else {
-      setSyncStatus('synced');
-    }
-  }, [mutateDirty]);
+  // ---- Flush cloud best-effort saat pagehide ----
+  useEffect(() => {
+    const handler = () => {
+      if (userRef.current) void flushSync();
+    };
+    window.addEventListener('pagehide', handler);
+    return () => window.removeEventListener('pagehide', handler);
+  }, [flushSync]);
 
   // ---- Online/offline: event online benar-benar memicu sinkronisasi ulang ----
   useEffect(() => {
@@ -238,9 +278,13 @@ export default function App() {
   }, []);
 
   // ---- Load + merge cloud, langganan realtime ----
+  // Dependensi pakai userId (bukan objek user) agar token refresh tidak
+  // memicu refetch + resubscribe. Pending deletes difilter dari cloud.
+  const userId = user?.id ?? null;
+
   useEffect(() => {
     const client = supabase;
-    if (!client || !user) {
+    if (!client || !userId) {
       setSyncStatus('guest');
       return;
     }
@@ -252,7 +296,7 @@ export default function App() {
       const { data: cloudNotes, error } = await client
         .from('notes')
         .select('*')
-        .eq('user_id', user.id)
+        .eq('user_id', userId)
         .order('position', { ascending: true });
 
       if (!isMounted) return;
@@ -264,6 +308,12 @@ export default function App() {
 
       const existingCloud = (cloudNotes || []) as NoteTab[];
       const cloudById = new Map(existingCloud.map((n) => [n.id, n]));
+
+      // Buang note yang sedang antre delete agar tidak "hidup lagi"
+      for (const id of pendingDeletesRef.current) {
+        cloudById.delete(id);
+      }
+
       const merged: NoteTab[] = [];
 
       for (const t of tabsRef.current) {
@@ -300,14 +350,14 @@ export default function App() {
     loadAndMergeNotes();
 
     const channel = client
-      .channel(`notes-sync-${user.id}`)
+      .channel(`notes-sync-${userId}`)
       .on(
         'postgres_changes',
         {
           event: '*',
           schema: 'public',
           table: 'notes',
-          filter: `user_id=eq.${user.id}`,
+          filter: `user_id=eq.${userId}`,
         },
         (payload) => {
           if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
@@ -349,7 +399,7 @@ export default function App() {
       isMounted = false;
       client.removeChannel(channel);
     };
-  }, [user, flushSync, mutateDirty]);
+  }, [userId, flushSync, mutateDirty]);
 
   // ---- Save: debounce per tab, offline -> tetap ditandai dirty & tersimpan lokal ----
   const scheduleCloudSave = useCallback(
@@ -433,27 +483,29 @@ export default function App() {
         .delete()
         .eq('id', id)
         .eq('user_id', currentUser.id);
-      if (error) pendingDeletesRef.current.add(id); // gagal -> antre, coba saat online
+      if (error) mutatePendingDeletes((s) => s.add(id)); // gagal -> antre, coba saat online
     } else if (currentUser) {
-      pendingDeletesRef.current.add(id); // offline -> antre
+      mutatePendingDeletes((s) => s.add(id)); // offline -> antre (persisted)
     }
   };
 
+  // Side effect (scheduleCloudSave) di luar updater agar tidak dipanggil ganda
+  // saat React menjalankan updater lebih dari sekali (StrictMode/concurrent).
   const handleRenameTab = (id: string, newTitle: string) => {
-    setTabs((prev) =>
-      prev.map((t) => {
-        if (t.id !== id) return t;
-        const updated: NoteTab = {
-          ...t,
-          title: newTitle,
-          // Jangan timpa pilihan bahasa manual pengguna
-          language: manualLangRef.current[id] ? t.language : detectLanguageFromFilename(newTitle),
-          updated_at: new Date().toISOString(),
-        };
-        scheduleCloudSave(updated);
-        return updated;
-      })
-    );
+    const target = tabsRef.current.find((t) => t.id === id);
+    if (!target) return;
+
+    const updated: NoteTab = {
+      ...target,
+      title: newTitle,
+      language: manualLangRef.current[id]
+        ? target.language
+        : detectLanguageFromFilename(newTitle),
+      updated_at: new Date().toISOString(),
+    };
+
+    setTabs((prev) => prev.map((t) => (t.id === id ? updated : t)));
+    scheduleCloudSave(updated);
   };
 
   const handleDuplicateTab = (id: string) => {
@@ -586,8 +638,8 @@ export default function App() {
     Object.values(saveTimersRef.current).forEach((t) => clearTimeout(t));
     saveTimersRef.current = {};
     dirtyIdsRef.current.clear();
-    pendingDeletesRef.current.clear();
     setDirtyIds([]);
+    mutatePendingDeletes((s) => s.clear());
     if (supabase) await supabase.auth.signOut();
     setUser(null);
     setSyncStatus('guest');
