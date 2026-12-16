@@ -36,6 +36,15 @@ const createDefaultTab = (index = 1): NoteTab => ({
 });
 
 const isLikelyBinary = (bytes: Uint8Array): boolean => {
+  // BOM UTF-16 LE/BE -> bukan biner (setiap karakter ASCII punya byte 0)
+  if (bytes.length >= 2) {
+    const b0 = bytes[0];
+    const b1 = bytes[1];
+    if ((b0 === 0xff && b1 === 0xfe) || (b0 === 0xfe && b1 === 0xff)) {
+      return false;
+    }
+  }
+
   const scan = Math.min(bytes.length, 8000);
   for (let i = 0; i < scan; i++) {
     if (bytes[i] === 0) return true;
@@ -82,6 +91,7 @@ export default function App() {
   const manualLangRef = useRef<Record<string, boolean>>({});
   const tabsRef = useRef<NoteTab[]>(tabs);
   const userRef = useRef<User | null>(null);
+  const resyncRef = useRef<(() => void) | null>(null);
 
   const activeTab = useMemo(() => {
     return tabs.find((t) => t.id === activeTabId) || tabs[0];
@@ -245,11 +255,16 @@ export default function App() {
     return () => window.removeEventListener('pagehide', handler);
   }, [flushSync]);
 
-  // ---- Online/offline: event online benar-benar memicu sinkronisasi ulang ----
+  // ---- Online/offline: online memicu resync penuh (fetch + merge + flush) ----
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      if (userRef.current) flushSync();
+      if (!userRef.current) return;
+      if (resyncRef.current) {
+        void resyncRef.current();
+      } else {
+        void flushSync();
+      }
     };
     const handleOffline = () => setIsOnline(false);
     window.addEventListener('online', handleOnline);
@@ -286,13 +301,82 @@ export default function App() {
     const client = supabase;
     if (!client || !userId) {
       setSyncStatus('guest');
+      resyncRef.current = null;
       return;
     }
 
     let isMounted = true;
+    let channel: ReturnType<typeof client.channel> | null = null;
+
+    const setupRealtime = () => {
+      if (channel || !isMounted) return;
+      channel = client
+        .channel(`notes-sync-${userId}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'notes',
+            filter: `user_id=eq.${userId}`,
+          },
+          (payload) => {
+            if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+              const incoming = payload.new as NoteTab;
+              const local = tabsRef.current.find((t) => t.id === incoming.id);
+              if (local) {
+                const incomingTime = new Date(incoming.updated_at).getTime();
+                const localTime = new Date(local.updated_at).getTime();
+
+                // Echo detection tahan terhadap pemotongan presisi timestamp
+                const isSamePayload =
+                  incoming.title === local.title &&
+                  incoming.content === local.content &&
+                  incoming.language === local.language &&
+                  incoming.position === local.position;
+
+                if (isSamePayload) {
+                  mutateDirty((s) => s.delete(incoming.id));
+                  return;
+                }
+
+                if (incomingTime <= localTime) {
+                  // Lokal lebih baru -> abaikan data lama
+                  return;
+                }
+
+                // Perubahan dari perangkat lain yang lebih baru -> terima
+                mutateDirty((s) => s.delete(incoming.id));
+                setTabs((prev) =>
+                  prev.map((t) => (t.id === incoming.id ? { ...t, ...incoming } : t))
+                );
+              } else {
+                setTabs((prev) => [...prev, incoming]);
+              }
+            } else if (payload.eventType === 'DELETE') {
+              const deletedId = payload.old?.id as string | undefined;
+              if (!deletedId || pendingDeletesRef.current.has(deletedId)) return;
+              setTabs((prev) => {
+                const filtered = prev.filter((t) => t.id !== deletedId);
+                return filtered.length > 0 ? filtered : [createDefaultTab(1)];
+              });
+            }
+          }
+        )
+        .subscribe();
+    };
 
     const loadAndMergeNotes = async () => {
-      setSyncStatus(navigator.onLine ? 'syncing' : 'offline');
+      if (!isMounted) return;
+
+      // Offline: jangan fetch sia-sia; subscribe tetap disiapkan
+      if (!navigator.onLine) {
+        setSyncStatus('offline');
+        setupRealtime();
+        return;
+      }
+
+      setSyncStatus('syncing');
       const { data: cloudNotes, error } = await client
         .from('notes')
         .select('*')
@@ -303,6 +387,7 @@ export default function App() {
       if (error) {
         console.error('Failed to fetch notes:', error);
         setSyncStatus('error');
+        setupRealtime();
         return;
       }
 
@@ -340,6 +425,9 @@ export default function App() {
 
       setTabs(merged);
 
+      // Subscribe SETELAH merge agar event realtime tidak tertimpa setTabs
+      setupRealtime();
+
       if (dirtyIdsRef.current.size > 0) {
         await flushSync();
       } else {
@@ -347,57 +435,16 @@ export default function App() {
       }
     };
 
-    loadAndMergeNotes();
+    resyncRef.current = () => {
+      void loadAndMergeNotes();
+    };
 
-    const channel = client
-      .channel(`notes-sync-${userId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'notes',
-          filter: `user_id=eq.${userId}`,
-        },
-        (payload) => {
-          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
-            const incoming = payload.new as NoteTab;
-            const local = tabsRef.current.find((t) => t.id === incoming.id);
-            if (local) {
-              const incomingTime = new Date(incoming.updated_at).getTime();
-              const localTime = new Date(local.updated_at).getTime();
-              if (incomingTime < localTime) {
-                // Lokal lebih baru -> abaikan data lama, lokal akan tersave
-                return;
-              }
-              if (incomingTime === localTime) {
-                // Echo dari save sendiri -> tandai bersih
-                mutateDirty((s) => s.delete(incoming.id));
-                return;
-              }
-              // Perubahan dari perangkat lain yang lebih baru -> terima
-              mutateDirty((s) => s.delete(incoming.id));
-              setTabs((prev) =>
-                prev.map((t) => (t.id === incoming.id ? { ...t, ...incoming } : t))
-              );
-            } else {
-              setTabs((prev) => [...prev, incoming]);
-            }
-          } else if (payload.eventType === 'DELETE') {
-            const deletedId = payload.old?.id as string | undefined;
-            if (!deletedId || pendingDeletesRef.current.has(deletedId)) return;
-            setTabs((prev) => {
-              const filtered = prev.filter((t) => t.id !== deletedId);
-              return filtered.length > 0 ? filtered : [createDefaultTab(1)];
-            });
-          }
-        }
-      )
-      .subscribe();
+    loadAndMergeNotes();
 
     return () => {
       isMounted = false;
-      client.removeChannel(channel);
+      resyncRef.current = null;
+      if (channel) client.removeChannel(channel);
     };
   }, [userId, flushSync, mutateDirty]);
 
@@ -483,14 +530,13 @@ export default function App() {
         .delete()
         .eq('id', id)
         .eq('user_id', currentUser.id);
-      if (error) mutatePendingDeletes((s) => s.add(id)); // gagal -> antre, coba saat online
+      if (error) mutatePendingDeletes((s) => s.add(id)); // gagal -> antre
     } else if (currentUser) {
       mutatePendingDeletes((s) => s.add(id)); // offline -> antre (persisted)
     }
   };
 
-  // Side effect (scheduleCloudSave) di luar updater agar tidak dipanggil ganda
-  // saat React menjalankan updater lebih dari sekali (StrictMode/concurrent).
+  // Side effect di luar updater agar tidak dipanggil ganda oleh React
   const handleRenameTab = (id: string, newTitle: string) => {
     const target = tabsRef.current.find((t) => t.id === id);
     if (!target) return;
@@ -540,12 +586,17 @@ export default function App() {
       alert(`File terlalu besar (maksimal ${MAX_FILE_SIZE / 1024 / 1024} MB): ${file.name}`);
       return;
     }
+
     const reader = new FileReader();
+
+    reader.onerror = () => {
+      alert(`Gagal membaca file: ${file.name}`);
+    };
+
     reader.onload = (e) => {
       const buffer = (e.target?.result as ArrayBuffer) || new ArrayBuffer(0);
       const bytes = new Uint8Array(buffer);
 
-      // Deteksi file biner: jangan rusakkan sebagai teks tanpa persetujuan
       if (isLikelyBinary(bytes)) {
         const ok = confirm(
           `"${file.name}" tampaknya berisi data biner. Membukanya sebagai teks dapat merusak isinya. Tetap buka?`
@@ -553,7 +604,15 @@ export default function App() {
         if (!ok) return;
       }
 
-      const text = new TextDecoder('utf-8').decode(bytes);
+      let text: string;
+      if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+        text = new TextDecoder('utf-16le').decode(bytes);
+      } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+        text = new TextDecoder('utf-16be').decode(bytes);
+      } else {
+        text = new TextDecoder('utf-8').decode(bytes);
+      }
+
       const importedTab: NoteTab = {
         id: generateId(),
         title: file.name,
@@ -566,6 +625,7 @@ export default function App() {
       setActiveTabId(importedTab.id);
       scheduleCloudSave(importedTab);
     };
+
     reader.readAsArrayBuffer(file);
   };
 
